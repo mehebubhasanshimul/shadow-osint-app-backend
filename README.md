@@ -44,3 +44,6 @@ pip install -r requirements.txt
 uvicorn app:app --port 8000
 # http://127.0.0.1:8000/scan?q=octocat
 ```
+
+
+v1.3.0: Web search link cards (Google/Bing/DuckDuckGo, no scraping), digital footprint summary, TikTok oEmbed, Codeforces, Stack Exchange, DuckDuckGo instant answer, GitHub email search, /tools open-source catalog (30), longer per-source timeouts (12s, Sherlock 40s deadline), update-check apk_size.

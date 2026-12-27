@@ -30,7 +30,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 TIMEOUT = float(os.getenv("SOURCE_TIMEOUT", "9"))
 CACHE_TTL = int(os.getenv("CACHE_TTL", "600"))
 RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MIN", "60"))
@@ -47,7 +47,7 @@ _hits: dict[str, deque] = defaultdict(deque)
 
 @app.middleware("http")
 async def rate_limit(request: Request, call_next):
-    if request.url.path not in ("/health", "/"):
+    if request.url.path not in ("/health", "/", "/update-check"):
         ip = request.client.host if request.client else "unknown"
         now = time.time()
         q = _hits[ip]
@@ -367,7 +367,7 @@ async def root():
     return {"app": "SHADOW OSINT APP Backend", "version": VERSION,
             "developer": "MEHEBUB HASAN SHIMUL",
             "endpoints": ["/health", "/detect?q=", "/scan?q=&type=auto",
-                          "POST /scan", "/password-range/{sha1_first5}", "/docs"],
+                          "POST /scan", "/password-range/{sha1_first5}", "/update-check", "/docs"],
             "types": ["phone", "email", "username", "ip", "domain", "url", "hash"],
             "note": "Public data only. No login/API key. No Holehe/Truecaller/MTProto/leaked data."}
 
@@ -376,6 +376,31 @@ async def root():
 async def health():
     return {"status": "ok", "version": VERSION, "cache_entries": len(_cache)}
 
+
+_update_cache: dict[str, Any] = {}
+
+@app.get("/update-check")
+async def update_check():
+    """Proxy GitHub Releases latest (cached 10 min) so the app WebView
+    (file:// origin) never hits api.github.com rate limits directly."""
+    hit=_update_cache.get("latest")
+    if hit and time.time()-hit[0] < 600:
+        d=dict(hit[1]); d["cached"]=True; return d
+    try:
+        async with httpx.AsyncClient() as client:
+            r=await client.get("https://api.github.com/repos/mehebubhasanshimul/shadow-osint-app/releases/latest",
+                headers={**UA,"Accept":"application/vnd.github+json"},timeout=10.0)
+        if r.status_code!=200: raise RuntimeError(f"github HTTP {r.status_code}")
+        d=r.json(); asset=next((a for a in d.get("assets",[]) if a.get("name","").lower().endswith(".apk")),None)
+        out={"tag_name":d.get("tag_name"),"version":(d.get("tag_name") or "").lstrip("vV"),
+             "name":d.get("name"),"body":d.get("body"),"html_url":d.get("html_url"),
+             "apk_url":asset.get("browser_download_url") if asset else d.get("html_url"),
+             "published_at":d.get("published_at"),"cached":False}
+        _update_cache["latest"]=(time.time(),out); return out
+    except Exception as e:
+        if hit:
+            d=dict(hit[1]); d["cached"]=True; d["stale"]=True; return d
+        return JSONResponse(status_code=502,content={"error":"update_check_unavailable","detail":type(e).__name__})
 
 @app.get("/detect")
 async def detect_route(q: str = Query(...)):

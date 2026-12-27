@@ -20,12 +20,17 @@ from typing import Any, Optional
 from urllib.parse import quote, urlparse
 
 import httpx
+try:
+    import phonenumbers
+    from phonenumbers import geocoder as _geo
+except Exception:
+    phonenumbers = None
 from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 TIMEOUT = float(os.getenv("SOURCE_TIMEOUT", "9"))
 CACHE_TTL = int(os.getenv("CACHE_TTL", "600"))
 RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MIN", "60"))
@@ -72,7 +77,7 @@ async def fetch(client: httpx.AsyncClient, source: str, url: str,
     t0 = time.time()
     try:
         r = await client.get(url, headers={**UA, **(headers or {})},
-                             timeout=TIMEOUT, follow_redirects=True)
+                             timeout=5.0, follow_redirects=True)
         ms = int((time.time() - t0) * 1000)
         if r.status_code == 404:
             c = card(source, "NOT FOUND", http=404, ms=ms, url=url)
@@ -138,28 +143,35 @@ DIAL = {"880": "Bangladesh", "91": "India", "92": "Pakistan", "1": "USA/Canada",
 
 
 def phone_cards(q: str):
-    digits = re.sub(r"\D", "", q)
-    local = digits[3:] if digits.startswith("880") else digits
-    if local and not local.startswith("0"):
-        local = "0" + local
-    op = BD_OPS.get(local[:3])
-    e164 = "+" + (digits if digits.startswith("880") else "880" + local.lstrip("0"))
-    country = "Bangladesh" if op else next(
-        (v for k, v in sorted(DIAL.items(), key=lambda x: -len(x[0]))
-         if digits.startswith(k)), "Unknown")
-    cards = [card("Phone intelligence (local)", "SUCCESS", data={
-        "input": q, "e164": e164, "national": local, "country": country,
-        "operator_prefix": op[0] if op else "unknown / not BD mobile",
-        "mcc_mnc": op[1] if op else None,
-        "valid_bd_mobile": bool(op and len(local) == 11),
-        "note": "Prefix operator only — an MNP-ported number may now be on another operator. No name/address lookup.",
-    })]
-    for name, link in (("WhatsApp", f"https://wa.me/{e164.lstrip('+')}"),
-                       ("Telegram", f"https://t.me/{e164}"),
-                       ("Caller ID / Truecaller", None)):
-        cards.append(card(name, "NO PUBLIC API", url=link, data={
-            "state": "FALLBACK · MANUAL",
-            "note": "No public API. Open the link on your own device; name/photo visibility depends on that person's privacy settings. No login/token lookup is done."}))
+    raw=q.strip(); digits=re.sub(r"\D","",raw)
+    # E.164: respect explicit +/00 country code; only BD local 01... gets 880.
+    if raw.startswith("+"): e164="+"+digits
+    elif digits.startswith("00") and len(digits)>4: e164="+"+digits[2:]
+    elif re.fullmatch(r"01\d{9}",digits): e164="+880"+digits[1:]
+    elif digits.startswith("880") and len(digits)==13: e164="+"+digits
+    else: e164="+"+digits  # as given; country uncertain, never force 880
+    country="Unknown"; national=digits; valid=None
+    if phonenumbers:
+        try:
+            num=phonenumbers.parse(e164,None)
+            valid=phonenumbers.is_valid_number(num)
+            country=_geo.description_for_number(num,"en") or country
+            national=phonenumbers.format_number(num,phonenumbers.PhoneNumberFormat.NATIONAL)
+        except Exception: pass
+    if country=="Unknown":
+        d=e164[1:]
+        country=next((v for k,v in sorted(DIAL.items(),key=lambda x:-len(x[0])) if d.startswith(k)),"Unknown")
+    is_bd=e164.startswith("+880")
+    local=("0"+e164[4:]) if is_bd else national
+    op=BD_OPS.get(local[:3]) if is_bd else None
+    cards=[card("Phone intelligence (local)","SUCCESS",data={
+        "input":q,"e164":e164,"national":national,"country":country,"valid":valid,
+        "operator_prefix":op[0] if op else ("unknown / not BD mobile" if is_bd else "non-BD number"),
+        "mcc_mnc":op[1] if op else None,"valid_bd_mobile":bool(op and len(local)==11),
+        "note":"Prefix operator only — MNP-ported numbers may be on another operator. No name/address lookup."})]
+    for name,link in (("WhatsApp",f"https://wa.me/{e164[1:]}"),("Telegram",f"https://t.me/{e164}"),("Caller ID / Truecaller",None)):
+        cards.append(card(name,"NO PUBLIC API",url=link,data={"state":"FALLBACK · MANUAL",
+            "note":"No public API. Open the link on your own device; visibility depends on privacy settings. No login/token lookup."}))
     return cards
 
 
@@ -193,7 +205,7 @@ SHERLOCK_SITES = [
     ("Quora", "https://www.quora.com/profile/{}"), ("VK", "https://vk.com/{}"),
     ("OK.ru", "https://ok.ru/{}"), ("Snapchat", "https://www.snapchat.com/add/{}"),
 ]
-_sherlock_sem = asyncio.Semaphore(8)  # respect rate limits
+_sherlock_sem = asyncio.Semaphore(16)  # respect rate limits
 
 
 async def sherlock_one(client, site: str, tmpl: str, user: str):
@@ -201,7 +213,7 @@ async def sherlock_one(client, site: str, tmpl: str, user: str):
     async with _sherlock_sem:
         t0 = time.time()
         try:
-            r = await client.get(url, headers=UA, timeout=TIMEOUT, follow_redirects=True)
+            r = await client.get(url, headers=UA, timeout=5.0, follow_redirects=True)
             ms = int((time.time() - t0) * 1000)
             if r.status_code == 200:
                 # soft-404 guard: final URL bounced to a login/home page
@@ -219,7 +231,15 @@ async def sherlock_one(client, site: str, tmpl: str, user: str):
 
 
 async def sherlock(client, user: str):
-    results = await asyncio.gather(*[sherlock_one(client, s, t, user) for s, t in SHERLOCK_SITES])
+    tasks=[asyncio.ensure_future(sherlock_one(client,s,t,user)) for s,t in SHERLOCK_SITES]
+    done,pending=await asyncio.wait(tasks,timeout=25)
+    for t in pending: t.cancel()
+    results=[]
+    for (site,tmpl),t in zip(SHERLOCK_SITES,tasks):
+        if t in done and not t.cancelled() and t.exception() is None: results.append(t.result())
+        else:
+            url=tmpl.format(quote(user,safe=""))
+            results.append({"site":site,"status":"UNKNOWN","http":None,"username":user,"profile_id":user,"profile_url":url,"url":url,"error":"deadline"})
     found = [r for r in results if r["status"] == "FOUND"]
     return card("Sherlock-style username check", "SUCCESS" if found else "NOT FOUND", data={
         "username": user, "checked": len(results), "found_count": len(found),

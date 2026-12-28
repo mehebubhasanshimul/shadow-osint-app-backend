@@ -3,8 +3,8 @@ SHADOW OSINT APP — Backend (Render)
 Developer: MEHEBUB HASAN SHIMUL · CYBER TEAM HELP
 
 Unified parallel /scan endpoint over public no-key APIs + guarded
-email account probing inside scan_email, with cache, per-IP rate
-limit, per-source timeouts and honest status badges.
+email account probing inside scan_email, with optional proxy support,
+cache, per-IP rate limit, per-source timeouts and honest status badges.
 """
 import asyncio
 import hashlib
@@ -26,7 +26,7 @@ except Exception:
     phonenumbers = None
 
 HOLEHE_ERRORS: list[str] = []
-HOLEHE_MODULES: list[Any] = []
+HOLEHE_MODULES: list[tuple[str, Any]] = []
 HOLEHE_AVAILABLE = False
 
 try:
@@ -34,7 +34,6 @@ try:
 
     for _mod_path, _attr_name in (
         ("holehe.modules.social_media.twitter", "twitter"),
-        ("holehe.modules.software.github", "github"),
         ("holehe.modules.music.spotify", "spotify"),
         ("holehe.modules.social_media.instagram", "instagram"),
         ("holehe.modules.social_media.snapchat", "snapchat"),
@@ -44,7 +43,7 @@ try:
             _m = __import__(_mod_path, fromlist=[_attr_name])
             _fn = getattr(_m, _attr_name)
             if callable(_fn):
-                HOLEHE_MODULES.append(_fn)
+                HOLEHE_MODULES.append((_attr_name, _fn))
             else:
                 HOLEHE_ERRORS.append(f"{_attr_name}: not callable")
         except Exception as e:
@@ -60,17 +59,24 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 TIMEOUT = float(os.getenv("SOURCE_TIMEOUT", "9"))
-PROBE_TIMEOUT = float(os.getenv("PROBE_TIMEOUT", "15"))
+PROBE_TIMEOUT = float(os.getenv("PROBE_TIMEOUT", "18"))
 CACHE_TTL = int(os.getenv("CACHE_TTL", "600"))
 RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MIN", "60"))
+PROXY_URL = (
+    os.getenv("PROXY_URL")
+    or os.getenv("HTTPS_PROXY")
+    or os.getenv("HTTP_PROXY")
+    or ""
+).strip() or None
+HOLEHE_PROXY_URL = os.getenv("HOLEHE_PROXY_URL", "").strip() or PROXY_URL
 UA = {"User-Agent": "SHADOW-OSINT-Backend/1.4 (+public-data OSINT; contact: developer)"}
 
 app = FastAPI(
     title="SHADOW OSINT APP Backend",
     version=VERSION,
-    description="Public-data OSINT + guarded email probing. No login / no API key.",
+    description="Public-data OSINT + guarded email probing with optional proxy.",
 )
 app.add_middleware(
     CORSMiddleware,
@@ -83,10 +89,26 @@ _cache: dict[str, tuple[float, Any]] = {}
 _hits: dict[str, deque] = defaultdict(deque)
 
 
+def _client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        first = xff.split(",")[0].strip()
+        if first:
+            return first
+    return request.client.host if request.client else "unknown"
+
+
+def _make_async_client(timeout: float, proxy: Optional[str] = None) -> httpx.AsyncClient:
+    kwargs: dict[str, Any] = {"timeout": timeout, "follow_redirects": True}
+    if proxy:
+        kwargs["proxy"] = proxy
+    return httpx.AsyncClient(**kwargs)
+
+
 @app.middleware("http")
 async def rate_limit(request: Request, call_next):
     if request.url.path not in ("/health", "/", "/update-check"):
-        ip = request.client.host if request.client else "unknown"
+        ip = _client_ip(request)
         now = time.time()
         q = _hits[ip]
         while q and now - q[0] > 60:
@@ -303,18 +325,36 @@ def phone_cards(q: str):
 def _run_holehe_sync(email: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
 
+    async def _call_one(mod_name: str, mod_fn: Any, client: httpx.AsyncClient):
+        before = len(out)
+        try:
+            await mod_fn(email, client, out)
+            if len(out) == before:
+                out.append({"name": mod_name, "exists": False, "rateLimit": False})
+        except Exception as e:
+            out.append({
+                "name": mod_name,
+                "exists": False,
+                "rateLimit": False,
+                "error": f"{type(e).__name__}: {e}",
+            })
+
     async def _runner():
-        async with httpx.AsyncClient(timeout=min(TIMEOUT, 7.0), follow_redirects=True) as hclient:
+        async with _make_async_client(
+            timeout=min(TIMEOUT, 7.0),
+            proxy=HOLEHE_PROXY_URL,
+        ) as hclient:
             async with trio.open_nursery() as nursery:
-                for mod in HOLEHE_MODULES:
-                    nursery.start_soon(mod, email, hclient, out)
+                for mod_name, mod_fn in HOLEHE_MODULES:
+                    nursery.start_soon(_call_one, mod_name, mod_fn, hclient)
 
     trio.run(_runner)
     return out
 
 
 async def probe_email_accounts(email: str):
-    key = f"holehe:{email.strip().lower()}"
+    norm = email.strip().lower()
+    key = f"holehe:{norm}:{HOLEHE_PROXY_URL or 'direct'}"
     hit = _cache.get(key)
     if hit and time.time() - hit[0] < CACHE_TTL:
         c = dict(hit[1])
@@ -332,21 +372,33 @@ async def probe_email_accounts(email: str):
     t0 = time.time()
     try:
         raw = await asyncio.wait_for(
-            anyio.to_thread.run_sync(_run_holehe_sync, email.strip().lower()),
+            anyio.to_thread.run_sync(_run_holehe_sync, norm),
             timeout=PROBE_TIMEOUT,
         )
         found = [x for x in raw if isinstance(x, dict) and x.get("exists") is True]
-        limited = [x.get("name") for x in raw if isinstance(x, dict) and x.get("rateLimit") is True]
+        limited = [
+            x.get("name")
+            for x in raw
+            if isinstance(x, dict) and x.get("rateLimit") is True
+        ]
+        errors = [
+            {"site": x.get("name"), "error": x.get("error")}
+            for x in raw
+            if isinstance(x, dict) and x.get("error")
+        ]
+        status = "SUCCESS" if found else ("ERROR" if errors and not limited else "NOT FOUND")
         c = card(
             "Email account probe (holehe)",
-            "SUCCESS" if found else "NOT FOUND",
+            status,
             ms=int((time.time() - t0) * 1000),
             data={
                 "email": email,
+                "proxy_enabled": bool(HOLEHE_PROXY_URL),
                 "checked_modules": len(HOLEHE_MODULES),
                 "found_count": len(found),
                 "found": found,
                 "rate_limited_sites": limited,
+                "errors": errors,
                 "import_errors": HOLEHE_ERRORS[:5],
             },
         )
@@ -355,7 +407,7 @@ async def probe_email_accounts(email: str):
     except asyncio.TimeoutError:
         return card("Email account probe (holehe)", "TIMEOUT", error=f"exceeded {PROBE_TIMEOUT}s")
     except Exception as e:
-        return card("Email account probe (holehe)", "ERROR", error=type(e).__name__)
+        return card("Email account probe (holehe)", "ERROR", error=f"{type(e).__name__}: {e}")
 
 
 SHERLOCK_SITES = [
@@ -655,7 +707,7 @@ async def run_scan(q: str, qtype: str):
     if qtype == "phone":
         cards = phone_cards(q)
     elif qtype in SCANNERS:
-        async with httpx.AsyncClient() as client:
+        async with _make_async_client(timeout=TIMEOUT + 3.0, proxy=PROXY_URL) as client:
             cards = await SCANNERS[qtype](client, q)
     else:
         cards = [card("detect", "ERROR", error=f"unknown type {qtype}")]
@@ -671,6 +723,8 @@ async def run_scan(q: str, qtype: str):
         "type": qtype,
         "version": VERSION,
         "developer": "MEHEBUB HASAN SHIMUL",
+        "proxy_enabled": bool(PROXY_URL),
+        "holehe_proxy_enabled": bool(HOLEHE_PROXY_URL),
         "holehe_available": HOLEHE_AVAILABLE,
         "holehe_modules_loaded": len(HOLEHE_MODULES),
         "ms": int((time.time() - t0) * 1000),
@@ -689,6 +743,8 @@ async def root():
         "app": "SHADOW OSINT APP Backend",
         "version": VERSION,
         "developer": "MEHEBUB HASAN SHIMUL",
+        "proxy_enabled": bool(PROXY_URL),
+        "holehe_proxy_enabled": bool(HOLEHE_PROXY_URL),
         "holehe_available": HOLEHE_AVAILABLE,
         "holehe_modules_loaded": len(HOLEHE_MODULES),
         "holehe_errors": HOLEHE_ERRORS[:5],
@@ -701,6 +757,8 @@ async def health():
     return {
         "status": "ok",
         "version": VERSION,
+        "proxy_enabled": bool(PROXY_URL),
+        "holehe_proxy_enabled": bool(HOLEHE_PROXY_URL),
         "holehe_available": HOLEHE_AVAILABLE,
         "holehe_modules_loaded": len(HOLEHE_MODULES),
         "holehe_errors": HOLEHE_ERRORS[:5],
@@ -732,7 +790,7 @@ async def scan_post(body: ScanIn):
 async def password_range(prefix: str):
     if not re.fullmatch(r"[a-fA-F0-9]{5}", prefix):
         return JSONResponse(status_code=400, content={"error": "prefix must be 5 hex chars"})
-    async with httpx.AsyncClient() as client:
+    async with _make_async_client(timeout=TIMEOUT + 3.0, proxy=PROXY_URL) as client:
         return await fetch(client, "HIBP Pwned Passwords (range)", f"https://api.pwnedpasswords.com/range/{prefix.upper()}", text=True)
 
 

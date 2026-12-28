@@ -2,16 +2,13 @@
 SHADOW OSINT APP — Backend (Render)
 Developer: MEHEBUB HASAN SHIMUL · CYBER TEAM HELP
 
-Unified parallel /scan endpoint over public no-key APIs + guarded
-email account probing inside scan_email, with dynamic priority module
-discovery, trio semaphore batching, optional proxy support, cache,
-per-IP rate limit, per-source timeouts and honest status badges.
+Curated holehe probing (no pkgutil forum noise) + legal/official API
+fallback cards for sites that fail or rate-limit unauthenticated probes.
 """
 import asyncio
 import hashlib
 import ipaddress
 import os
-import pkgutil
 import re
 import time
 from collections import defaultdict, deque
@@ -27,13 +24,12 @@ try:
 except Exception:
     phonenumbers = None
 
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 TIMEOUT = float(os.getenv("SOURCE_TIMEOUT", "9"))
-PROBE_TIMEOUT = float(os.getenv("PROBE_TIMEOUT", "35"))
+PROBE_TIMEOUT = float(os.getenv("PROBE_TIMEOUT", "25"))
 CACHE_TTL = int(os.getenv("CACHE_TTL", "600"))
 RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MIN", "60"))
-MAX_HOLEHE_MODULES = int(os.getenv("MAX_HOLEHE_MODULES", "30"))
-HOLEHE_BATCH_SIZE = int(os.getenv("HOLEHE_BATCH_SIZE", "10"))
+HOLEHE_BATCH_SIZE = int(os.getenv("HOLEHE_BATCH_SIZE", "6"))
 
 PROXY_URL = (
     os.getenv("PROXY_URL")
@@ -42,16 +38,58 @@ PROXY_URL = (
     or ""
 ).strip() or None
 HOLEHE_PROXY_URL = os.getenv("HOLEHE_PROXY_URL", "").strip() or PROXY_URL
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip() or None
 
 UA = {"User-Agent": "SHADOW-OSINT-Backend/1.4 (+public-data OSINT; contact: developer)"}
 
-HOLEHE_SKIP = {"snapchat"}
-HOLEHE_PRIORITY = [
-    "facebook", "youtube", "tiktok", "adobe", "github", "amazon",
-    "instagram", "twitter", "spotify", "pinterest", "reddit", "linkedin",
-    "tumblr", "twitch", "discord", "telegram", "medium", "quora",
-    "flickr", "vimeo", "soundcloud", "dribbble", "behance", "codepen",
-    "gitlab", "bitbucket", "npm", "pypi", "docker", "wordpress",
+# Curated holehe modules only (excludes broken/blocked: snapchat, github, archive, pinterest, soundcloud)
+CURATED_HOLEHE_SPECS: list[tuple[str, str]] = [
+    ("holehe.modules.social_media.twitter", "twitter"),
+    ("holehe.modules.music.spotify", "spotify"),
+    ("holehe.modules.software.adobe", "adobe"),
+    ("holehe.modules.social_media.tumblr", "tumblr"),
+    ("holehe.modules.social_media.flickr", "flickr"),
+    ("holehe.modules.coding.codepen", "codepen"),
+    ("holehe.modules.social_media.quora", "quora"),
+    ("holehe.modules.social_media.wordpress", "wordpress"),
+]
+
+LEGAL_API_FALLBACKS = [
+    {
+        "platform": "GitHub",
+        "reason": "holehe probe broken/rate-limited",
+        "official_api": "https://api.github.com/search/users",
+        "docs": "https://docs.github.com/en/rest/search/search",
+        "auth": "Optional GITHUB_TOKEN (env)",
+    },
+    {
+        "platform": "Internet Archive",
+        "reason": "ConnectError on direct probe",
+        "official_api": "https://web.archive.org/cdx/search/cdx",
+        "docs": "https://archive.org/help/wayback_api.php",
+        "auth": "Public (rate-limited)",
+    },
+    {
+        "platform": "Spotify",
+        "reason": "Unauthenticated probe unstable",
+        "official_api": "https://api.spotify.com/v1/search",
+        "docs": "https://developer.spotify.com/personal/documentation/web-api",
+        "auth": "OAuth / Client Credentials",
+    },
+    {
+        "platform": "X (Twitter)",
+        "reason": "Cloud IP / anti-bot blocking",
+        "official_api": "https://api.x.com/2/users/by",
+        "docs": "https://docs.x.com/",
+        "auth": "OAuth / Bearer Token",
+    },
+    {
+        "platform": "Meta (Facebook / Instagram) & TikTok / Amazon",
+        "reason": "No reliable public email-existence probe",
+        "official_api": None,
+        "docs": None,
+        "auth": "Manual / Official Platform Consent",
+    },
 ]
 
 HOLEHE_ERRORS: list[str] = []
@@ -60,38 +98,18 @@ HOLEHE_AVAILABLE = False
 
 try:
     import trio
-    import holehe.modules as _holehe_modules
 
-    def _discover_holehe_modules(limit: int) -> list[tuple[str, Any]]:
-        by_name: dict[str, tuple[str, Any]] = {}
-        for _importer, mod_name, is_pkg in pkgutil.walk_packages(
-            _holehe_modules.__path__, prefix="holehe.modules."
-        ):
-            if is_pkg:
-                continue
-            short = mod_name.rsplit(".", 1)[-1]
-            if short in HOLEHE_SKIP or short in by_name:
-                continue
-            try:
-                m = __import__(mod_name, fromlist=[short])
-                fn = getattr(m, short, None)
-                if callable(fn):
-                    by_name[short] = (short, fn)
-            except Exception as e:
-                if len(HOLEHE_ERRORS) < 12:
-                    HOLEHE_ERRORS.append(f"{short}: {type(e).__name__}: {e}")
+    for _mod_path, _attr_name in CURATED_HOLEHE_SPECS:
+        try:
+            _m = __import__(_mod_path, fromlist=[_attr_name])
+            _fn = getattr(_m, _attr_name, None)
+            if callable(_fn):
+                HOLEHE_MODULES.append((_attr_name, _fn))
+            else:
+                HOLEHE_ERRORS.append(f"{_attr_name}: not callable")
+        except Exception as e:
+            HOLEHE_ERRORS.append(f"{_attr_name}: {type(e).__name__}: {e}")
 
-        ordered: list[tuple[str, Any]] = []
-        for name in HOLEHE_PRIORITY:
-            if name in by_name:
-                ordered.append(by_name.pop(name))
-        for name in sorted(by_name.keys()):
-            if len(ordered) >= limit:
-                break
-            ordered.append(by_name[name])
-        return ordered[:limit]
-
-    HOLEHE_MODULES = _discover_holehe_modules(MAX_HOLEHE_MODULES)
     HOLEHE_AVAILABLE = bool(HOLEHE_MODULES)
 except Exception as e:
     trio = None
@@ -105,7 +123,7 @@ from pydantic import BaseModel
 app = FastAPI(
     title="SHADOW OSINT APP Backend",
     version=VERSION,
-    description="Public-data OSINT + guarded email probing with optional proxy.",
+    description="Curated OSINT + guarded email probing + legal API fallbacks.",
 )
 app.add_middleware(
     CORSMiddleware,
@@ -222,6 +240,13 @@ async def fetch(
     if c["status"] in ("SUCCESS", "NOT FOUND"):
         _cache[key] = (time.time(), c)
     return c
+
+
+def _github_headers() -> dict[str, str]:
+    h = {"Accept": "application/vnd.github+json"}
+    if GITHUB_TOKEN:
+        h["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+    return h
 
 
 async def doh(client: httpx.AsyncClient, name: str, rtype: str):
@@ -395,7 +420,7 @@ def _run_holehe_sync(email: str) -> list[dict[str, Any]]:
 
 async def probe_email_accounts(email: str):
     norm = email.strip().lower()
-    key = f"holehe:{norm}:{HOLEHE_PROXY_URL or 'direct'}:{len(HOLEHE_MODULES)}"
+    key = f"holehe:curated:{norm}:{HOLEHE_PROXY_URL or 'direct'}:{len(HOLEHE_MODULES)}"
     hit = _cache.get(key)
     if hit and time.time() - hit[0] < CACHE_TTL:
         c = dict(hit[1])
@@ -404,10 +429,10 @@ async def probe_email_accounts(email: str):
 
     if not HOLEHE_AVAILABLE or trio is None:
         return card(
-            "Email account probe (holehe)",
+            "Email account probe (holehe curated)",
             "SKIPPED",
             error="holehe/trio not available in runtime",
-            data={"errors": HOLEHE_ERRORS[:5]},
+            data={"errors": HOLEHE_ERRORS[:5], "legal_api_fallbacks": LEGAL_API_FALLBACKS},
         )
 
     t0 = time.time()
@@ -429,27 +454,29 @@ async def probe_email_accounts(email: str):
         ]
         status = "SUCCESS" if found else ("ERROR" if errors and not limited else "NOT FOUND")
         c = card(
-            "Email account probe (holehe)",
+            "Email account probe (holehe curated)",
             status,
             ms=int((time.time() - t0) * 1000),
             data={
                 "email": email,
+                "mode": "curated",
                 "proxy_enabled": bool(HOLEHE_PROXY_URL),
                 "checked_modules": len(HOLEHE_MODULES),
                 "loaded_names": [n for n, _ in HOLEHE_MODULES],
                 "found_count": len(found),
                 "found": found,
                 "rate_limited_sites": limited,
-                "errors": errors[:15],
+                "errors": errors[:10],
                 "import_errors": HOLEHE_ERRORS[:5],
+                "legal_api_fallbacks": LEGAL_API_FALLBACKS,
             },
         )
         _cache[key] = (time.time(), c)
         return c
     except asyncio.TimeoutError:
-        return card("Email account probe (holehe)", "TIMEOUT", error=f"exceeded {PROBE_TIMEOUT}s")
+        return card("Email account probe (holehe curated)", "TIMEOUT", error=f"exceeded {PROBE_TIMEOUT}s")
     except Exception as e:
-        return card("Email account probe (holehe)", "ERROR", error=f"{type(e).__name__}: {e}")
+        return card("Email account probe (holehe curated)", "ERROR", error=f"{type(e).__name__}: {e}")
 
 
 SHERLOCK_SITES = [
@@ -574,7 +601,12 @@ async def scan_email(client: httpx.AsyncClient, q: str):
         fetch(client, "Disify", f"https://www.disify.com/api/email/{quote(q)}"),
         fetch(client, "Gravatar", f"https://en.gravatar.com/{md5}.json"),
         fetch(client, "Hudson Rock", f"https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-email?email={quote(q)}"),
-        fetch(client, "GitHub Email Search", f"https://api.github.com/search/users?q={quote(q)}+in:email"),
+        fetch(
+            client,
+            "GitHub Email Search (API)",
+            f"https://api.github.com/search/users?q={quote(q)}+in:email",
+            headers=_github_headers(),
+        ),
         doh(client, domain, "MX"),
         doh(client, domain, "TXT"),
         doh(client, f"_dmarc.{domain}", "TXT"),
@@ -594,7 +626,7 @@ async def scan_email(client: httpx.AsyncClient, q: str):
 async def scan_username(client: httpx.AsyncClient, q: str):
     u = quote(q)
     tasks = [
-        fetch(client, "GitHub", f"https://api.github.com/users/{u}"),
+        fetch(client, "GitHub", f"https://api.github.com/users/{u}", headers=_github_headers()),
         fetch(client, "GitLab", f"https://gitlab.com/api/v4/users?username={u}"),
         fetch(client, "Dev.to", f"https://dev.to/api/users/by_username?url={u}"),
         fetch(client, "HackerNews", f"https://hacker-news.firebaseio.com/v0/user/{u}.json"),
@@ -626,10 +658,11 @@ async def scan_ip(client: httpx.AsyncClient, q: str):
 
 
 async def scan_domain(client: httpx.AsyncClient, q: str):
+    cdx_url = f"https://web.archive.org/cdx/search/cdx?url={quote(q)}&output=json&limit=5"
     tasks = [doh(client, q, t) for t in ("A", "AAAA", "MX", "TXT", "NS", "CNAME", "SOA")]
     tasks += [
         fetch(client, "RDAP", f"https://rdap.org/domain/{quote(q)}"),
-        fetch(client, "Wayback", f"https://archive.org/wayback/available?url={quote(q)}"),
+        fetch(client, "Wayback CDX API", cdx_url),
         fetch(client, "crt.sh", f"https://crt.sh/?q=%25.{quote(q)}&output=json"),
         fetch(client, "urlscan search", f"https://urlscan.io/api/v1/search/?q=domain:{quote(q)}"),
         fetch(client, "Common Crawl", f"https://index.commoncrawl.org/CC-MAIN-2024-10-index?url={quote(q)}&output=json", text=True),
@@ -640,8 +673,9 @@ async def scan_domain(client: httpx.AsyncClient, q: str):
 
 async def scan_url(client: httpx.AsyncClient, q: str):
     host = urlparse(q).hostname or ""
+    cdx_url = f"https://web.archive.org/cdx/search/cdx?url={quote(q, safe='')}&output=json&limit=5"
     tasks = [
-        fetch(client, "Wayback", f"https://archive.org/wayback/available?url={quote(q, safe='')}"),
+        fetch(client, "Wayback CDX API", cdx_url),
         fetch(client, "urlscan search", f"https://urlscan.io/api/v1/search/?q=page.url:{quote(q, safe='')}"),
         doh(client, host, "A"),
     ]
@@ -767,6 +801,7 @@ async def run_scan(q: str, qtype: str):
         "developer": "MEHEBUB HASAN SHIMUL",
         "proxy_enabled": bool(PROXY_URL),
         "holehe_proxy_enabled": bool(HOLEHE_PROXY_URL),
+        "holehe_mode": "curated",
         "holehe_available": HOLEHE_AVAILABLE,
         "holehe_modules_loaded": len(HOLEHE_MODULES),
         "ms": int((time.time() - t0) * 1000),
@@ -787,9 +822,11 @@ async def root():
         "developer": "MEHEBUB HASAN SHIMUL",
         "proxy_enabled": bool(PROXY_URL),
         "holehe_proxy_enabled": bool(HOLEHE_PROXY_URL),
+        "holehe_mode": "curated",
         "holehe_available": HOLEHE_AVAILABLE,
         "holehe_modules_loaded": len(HOLEHE_MODULES),
         "holehe_errors": HOLEHE_ERRORS[:5],
+        "legal_api_fallbacks": LEGAL_API_FALLBACKS,
         "endpoints": ["/health", "/detect?q=", "/scan?q=&type=auto", "POST /scan", "/password-range/{sha1_first5}", "/docs"],
     }
 
@@ -801,6 +838,7 @@ async def health():
         "version": VERSION,
         "proxy_enabled": bool(PROXY_URL),
         "holehe_proxy_enabled": bool(HOLEHE_PROXY_URL),
+        "holehe_mode": "curated",
         "holehe_available": HOLEHE_AVAILABLE,
         "holehe_modules_loaded": len(HOLEHE_MODULES),
         "holehe_errors": HOLEHE_ERRORS[:5],

@@ -25,32 +25,42 @@ try:
 except Exception:
     phonenumbers = None
 
+HOLEHE_ERRORS: list[str] = []
+HOLEHE_MODULES: list[Any] = []
+HOLEHE_AVAILABLE = False
+
 try:
     import trio
-    from holehe.modules.music import spotify
-    from holehe.modules.social_media import instagram, snapchat, twitter
-    from holehe.modules.software import adobe, github
 
-    HOLEHE_MODULES = [
-        twitter.twitter,
-        instagram.instagram,
-        snapchat.snapchat,
-        github.github,
-        adobe.adobe,
-        spotify.spotify,
-    ]
-    HOLEHE_AVAILABLE = True
-except Exception:
+    for _mod_path, _attr_name in (
+        ("holehe.modules.social_media.twitter", "twitter"),
+        ("holehe.modules.software.github", "github"),
+        ("holehe.modules.music.spotify", "spotify"),
+        ("holehe.modules.social_media.instagram", "instagram"),
+        ("holehe.modules.social_media.snapchat", "snapchat"),
+        ("holehe.modules.software.adobe", "adobe"),
+    ):
+        try:
+            _m = __import__(_mod_path, fromlist=[_attr_name])
+            _fn = getattr(_m, _attr_name)
+            if callable(_fn):
+                HOLEHE_MODULES.append(_fn)
+            else:
+                HOLEHE_ERRORS.append(f"{_attr_name}: not callable")
+        except Exception as e:
+            HOLEHE_ERRORS.append(f"{_attr_name}: {type(e).__name__}: {e}")
+
+    HOLEHE_AVAILABLE = bool(HOLEHE_MODULES)
+except Exception as e:
     trio = None
-    HOLEHE_MODULES = []
-    HOLEHE_AVAILABLE = False
+    HOLEHE_ERRORS.append(f"core: {type(e).__name__}: {e}")
 
 from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 TIMEOUT = float(os.getenv("SOURCE_TIMEOUT", "9"))
 PROBE_TIMEOUT = float(os.getenv("PROBE_TIMEOUT", "15"))
 CACHE_TTL = int(os.getenv("CACHE_TTL", "600"))
@@ -311,11 +321,12 @@ async def probe_email_accounts(email: str):
         c["cached"] = True
         return c
 
-    if not HOLEHE_AVAILABLE:
+    if not HOLEHE_AVAILABLE or trio is None:
         return card(
             "Email account probe (holehe)",
             "SKIPPED",
-            error="holehe/trio not installed in runtime",
+            error="holehe/trio not available in runtime",
+            data={"errors": HOLEHE_ERRORS[:5]},
         )
 
     t0 = time.time()
@@ -336,6 +347,7 @@ async def probe_email_accounts(email: str):
                 "found_count": len(found),
                 "found": found,
                 "rate_limited_sites": limited,
+                "import_errors": HOLEHE_ERRORS[:5],
             },
         )
         _cache[key] = (time.time(), c)
@@ -660,6 +672,7 @@ async def run_scan(q: str, qtype: str):
         "version": VERSION,
         "developer": "MEHEBUB HASAN SHIMUL",
         "holehe_available": HOLEHE_AVAILABLE,
+        "holehe_modules_loaded": len(HOLEHE_MODULES),
         "ms": int((time.time() - t0) * 1000),
         "summary": {
             "total": total,
@@ -677,13 +690,22 @@ async def root():
         "version": VERSION,
         "developer": "MEHEBUB HASAN SHIMUL",
         "holehe_available": HOLEHE_AVAILABLE,
+        "holehe_modules_loaded": len(HOLEHE_MODULES),
+        "holehe_errors": HOLEHE_ERRORS[:5],
         "endpoints": ["/health", "/detect?q=", "/scan?q=&type=auto", "POST /scan", "/password-range/{sha1_first5}", "/docs"],
     }
 
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "version": VERSION, "holehe_available": HOLEHE_AVAILABLE, "cache_entries": len(_cache)}
+    return {
+        "status": "ok",
+        "version": VERSION,
+        "holehe_available": HOLEHE_AVAILABLE,
+        "holehe_modules_loaded": len(HOLEHE_MODULES),
+        "holehe_errors": HOLEHE_ERRORS[:5],
+        "cache_entries": len(_cache),
+    }
 
 
 @app.get("/detect")

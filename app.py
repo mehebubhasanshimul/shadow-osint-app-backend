@@ -3,13 +3,15 @@ SHADOW OSINT APP — Backend (Render)
 Developer: MEHEBUB HASAN SHIMUL · CYBER TEAM HELP
 
 Unified parallel /scan endpoint over public no-key APIs + guarded
-email account probing inside scan_email, with optional proxy support,
-cache, per-IP rate limit, per-source timeouts and honest status badges.
+email account probing inside scan_email, with dynamic priority module
+discovery, trio semaphore batching, optional proxy support, cache,
+per-IP rate limit, per-source timeouts and honest status badges.
 """
 import asyncio
 import hashlib
 import ipaddress
 import os
+import pkgutil
 import re
 import time
 from collections import defaultdict, deque
@@ -25,30 +27,71 @@ try:
 except Exception:
     phonenumbers = None
 
+VERSION = "1.4.3"
+TIMEOUT = float(os.getenv("SOURCE_TIMEOUT", "9"))
+PROBE_TIMEOUT = float(os.getenv("PROBE_TIMEOUT", "35"))
+CACHE_TTL = int(os.getenv("CACHE_TTL", "600"))
+RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MIN", "60"))
+MAX_HOLEHE_MODULES = int(os.getenv("MAX_HOLEHE_MODULES", "30"))
+HOLEHE_BATCH_SIZE = int(os.getenv("HOLEHE_BATCH_SIZE", "10"))
+
+PROXY_URL = (
+    os.getenv("PROXY_URL")
+    or os.getenv("HTTPS_PROXY")
+    or os.getenv("HTTP_PROXY")
+    or ""
+).strip() or None
+HOLEHE_PROXY_URL = os.getenv("HOLEHE_PROXY_URL", "").strip() or PROXY_URL
+
+UA = {"User-Agent": "SHADOW-OSINT-Backend/1.4 (+public-data OSINT; contact: developer)"}
+
+HOLEHE_SKIP = {"snapchat"}
+HOLEHE_PRIORITY = [
+    "facebook", "youtube", "tiktok", "adobe", "github", "amazon",
+    "instagram", "twitter", "spotify", "pinterest", "reddit", "linkedin",
+    "tumblr", "twitch", "discord", "telegram", "medium", "quora",
+    "flickr", "vimeo", "soundcloud", "dribbble", "behance", "codepen",
+    "gitlab", "bitbucket", "npm", "pypi", "docker", "wordpress",
+]
+
 HOLEHE_ERRORS: list[str] = []
 HOLEHE_MODULES: list[tuple[str, Any]] = []
 HOLEHE_AVAILABLE = False
 
 try:
     import trio
+    import holehe.modules as _holehe_modules
 
-    for _mod_path, _attr_name in (
-        ("holehe.modules.social_media.twitter", "twitter"),
-        ("holehe.modules.music.spotify", "spotify"),
-        ("holehe.modules.social_media.instagram", "instagram"),
-        ("holehe.modules.social_media.snapchat", "snapchat"),
-        ("holehe.modules.software.adobe", "adobe"),
-    ):
-        try:
-            _m = __import__(_mod_path, fromlist=[_attr_name])
-            _fn = getattr(_m, _attr_name)
-            if callable(_fn):
-                HOLEHE_MODULES.append((_attr_name, _fn))
-            else:
-                HOLEHE_ERRORS.append(f"{_attr_name}: not callable")
-        except Exception as e:
-            HOLEHE_ERRORS.append(f"{_attr_name}: {type(e).__name__}: {e}")
+    def _discover_holehe_modules(limit: int) -> list[tuple[str, Any]]:
+        by_name: dict[str, tuple[str, Any]] = {}
+        for _importer, mod_name, is_pkg in pkgutil.walk_packages(
+            _holehe_modules.__path__, prefix="holehe.modules."
+        ):
+            if is_pkg:
+                continue
+            short = mod_name.rsplit(".", 1)[-1]
+            if short in HOLEHE_SKIP or short in by_name:
+                continue
+            try:
+                m = __import__(mod_name, fromlist=[short])
+                fn = getattr(m, short, None)
+                if callable(fn):
+                    by_name[short] = (short, fn)
+            except Exception as e:
+                if len(HOLEHE_ERRORS) < 12:
+                    HOLEHE_ERRORS.append(f"{short}: {type(e).__name__}: {e}")
 
+        ordered: list[tuple[str, Any]] = []
+        for name in HOLEHE_PRIORITY:
+            if name in by_name:
+                ordered.append(by_name.pop(name))
+        for name in sorted(by_name.keys()):
+            if len(ordered) >= limit:
+                break
+            ordered.append(by_name[name])
+        return ordered[:limit]
+
+    HOLEHE_MODULES = _discover_holehe_modules(MAX_HOLEHE_MODULES)
     HOLEHE_AVAILABLE = bool(HOLEHE_MODULES)
 except Exception as e:
     trio = None
@@ -58,20 +101,6 @@ from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-
-VERSION = "1.4.2"
-TIMEOUT = float(os.getenv("SOURCE_TIMEOUT", "9"))
-PROBE_TIMEOUT = float(os.getenv("PROBE_TIMEOUT", "18"))
-CACHE_TTL = int(os.getenv("CACHE_TTL", "600"))
-RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MIN", "60"))
-PROXY_URL = (
-    os.getenv("PROXY_URL")
-    or os.getenv("HTTPS_PROXY")
-    or os.getenv("HTTP_PROXY")
-    or ""
-).strip() or None
-HOLEHE_PROXY_URL = os.getenv("HOLEHE_PROXY_URL", "").strip() or PROXY_URL
-UA = {"User-Agent": "SHADOW-OSINT-Backend/1.4 (+public-data OSINT; contact: developer)"}
 
 app = FastAPI(
     title="SHADOW OSINT APP Backend",
@@ -324,29 +353,41 @@ def phone_cards(q: str):
 
 def _run_holehe_sync(email: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
+    sem = trio.Semaphore(max(1, HOLEHE_BATCH_SIZE))
 
     async def _call_one(mod_name: str, mod_fn: Any, client: httpx.AsyncClient):
-        before = len(out)
-        try:
-            await mod_fn(email, client, out)
-            if len(out) == before:
-                out.append({"name": mod_name, "exists": False, "rateLimit": False})
-        except Exception as e:
-            out.append({
-                "name": mod_name,
-                "exists": False,
-                "rateLimit": False,
-                "error": f"{type(e).__name__}: {e}",
-            })
+        async with sem:
+            before = len(out)
+            try:
+                with trio.fail_after(min(TIMEOUT, 7.0)):
+                    await mod_fn(email, client, out)
+                if len(out) == before:
+                    out.append({"name": mod_name, "exists": False, "rateLimit": False})
+            except Exception as e:
+                out.append({
+                    "name": mod_name,
+                    "exists": False,
+                    "rateLimit": False,
+                    "error": f"{type(e).__name__}: {e}",
+                })
 
     async def _runner():
         async with _make_async_client(
             timeout=min(TIMEOUT, 7.0),
             proxy=HOLEHE_PROXY_URL,
         ) as hclient:
-            async with trio.open_nursery() as nursery:
-                for mod_name, mod_fn in HOLEHE_MODULES:
-                    nursery.start_soon(_call_one, mod_name, mod_fn, hclient)
+            try:
+                async with trio.open_nursery() as nursery:
+                    for mod_name, mod_fn in HOLEHE_MODULES:
+                        nursery.start_soon(_call_one, mod_name, mod_fn, hclient)
+            except BaseExceptionGroup as eg:
+                for exc in eg.exceptions:
+                    out.append({
+                        "name": "nursery",
+                        "exists": False,
+                        "rateLimit": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    })
 
     trio.run(_runner)
     return out
@@ -354,7 +395,7 @@ def _run_holehe_sync(email: str) -> list[dict[str, Any]]:
 
 async def probe_email_accounts(email: str):
     norm = email.strip().lower()
-    key = f"holehe:{norm}:{HOLEHE_PROXY_URL or 'direct'}"
+    key = f"holehe:{norm}:{HOLEHE_PROXY_URL or 'direct'}:{len(HOLEHE_MODULES)}"
     hit = _cache.get(key)
     if hit and time.time() - hit[0] < CACHE_TTL:
         c = dict(hit[1])
@@ -376,11 +417,11 @@ async def probe_email_accounts(email: str):
             timeout=PROBE_TIMEOUT,
         )
         found = [x for x in raw if isinstance(x, dict) and x.get("exists") is True]
-        limited = [
-            x.get("name")
+        limited = sorted({
+            str(x.get("name"))
             for x in raw
             if isinstance(x, dict) and x.get("rateLimit") is True
-        ]
+        })
         errors = [
             {"site": x.get("name"), "error": x.get("error")}
             for x in raw
@@ -395,10 +436,11 @@ async def probe_email_accounts(email: str):
                 "email": email,
                 "proxy_enabled": bool(HOLEHE_PROXY_URL),
                 "checked_modules": len(HOLEHE_MODULES),
+                "loaded_names": [n for n, _ in HOLEHE_MODULES],
                 "found_count": len(found),
                 "found": found,
                 "rate_limited_sites": limited,
-                "errors": errors,
+                "errors": errors[:15],
                 "import_errors": HOLEHE_ERRORS[:5],
             },
         )
